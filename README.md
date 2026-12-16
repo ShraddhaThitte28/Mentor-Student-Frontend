@@ -2,7 +2,7 @@
 
 The official **Next.js (App Router) + React + TypeScript + Tailwind CSS** frontend for the **1-on-1 Mentor–Student Platform**, a real-time collaborative mentoring workspace supporting role-based authentication, session scheduling and joining, live CRDT-based collaborative code editing, persistent WebSocket chat, and peer-to-peer WebRTC video/audio calling.
 
-> **Complete Project Documentation:** For the full MCA project report covering system architecture, database schema, security model, complete API/WebSocket specifications, test evidence, and deployment architecture, see **[PROJECT_DOCUMENTATION.md](https://github.com/ShraddhaThitte28/mentor-student-platform/blob/main/docs/PROJECT_DOCUMENTATION.md)** in the complete project repository.
+> **Complete Project Documentation:** For the full project report covering system architecture, database schema, security model, complete API/WebSocket specifications, test evidence, and deployment architecture, see **[PROJECT_DOCUMENTATION.md](https://github.com/ShraddhaThitte28/mentor-student-platform/blob/main/docs/PROJECT_DOCUMENTATION.md)** in the complete project repository.
 
 ---
 
