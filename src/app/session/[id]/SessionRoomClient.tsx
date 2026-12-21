@@ -13,7 +13,11 @@ import {
   joinSession,
   type SessionData,
 } from "@/lib/sessions";
-import { getSupabaseClient } from "@/lib/supabase";
+import {
+  getSupabaseClient,
+  getValidAccessToken,
+  runWithFreshToken,
+} from "@/lib/supabase";
 
 const CollaborativeCodeEditor = dynamic(
   () => import("@/components/CollaborativeCodeEditor"),
@@ -57,18 +61,22 @@ export default function SessionRoomClient() {
       }
 
       try {
-        const supabase = getSupabaseClient();
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-
-        if (!session?.access_token) {
+        const initialToken = await getValidAccessToken(false);
+        if (!initialToken) {
           router.replace("/login");
           return;
         }
 
-        const token = session.access_token;
-        const loadedProfile = await getMyProfile(token);
+        let token = initialToken;
+        const loadedProfile = await runWithFreshToken(
+          (freshToken) => {
+            token = freshToken;
+            return getMyProfile(freshToken);
+          },
+          (refreshedToken) => {
+            token = refreshedToken;
+          }
+        );
         if (!active) {
           return;
         }
@@ -76,11 +84,20 @@ export default function SessionRoomClient() {
         setProfile(loadedProfile);
 
         try {
-          const loadedSession = await getSession(token, sessionId);
+          const loadedSession = await runWithFreshToken(
+            (freshToken) => getSession(freshToken, sessionId),
+            (refreshedToken) => {
+              if (active) setAccessToken(refreshedToken);
+            }
+          );
           if (active) {
             setSessionData(loadedSession);
           }
         } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            router.replace("/login");
+            return;
+          }
           if (
             active &&
             err instanceof ApiError &&
@@ -89,15 +106,27 @@ export default function SessionRoomClient() {
           ) {
             setCanJoinViaLink(true);
           } else if (active) {
+            const msg =
+              err instanceof Error ? err.message : "Unable to load session.";
             setError(
-              err instanceof Error ? err.message : "Unable to load session."
+              /failed to fetch|networkerror/i.test(msg)
+                ? "Network connection interrupted. Please check your internet connection and refresh if needed."
+                : msg
             );
           }
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login");
+          return;
+        }
         if (active) {
+          const msg =
+            err instanceof Error ? err.message : "Unable to verify account.";
           setError(
-            err instanceof Error ? err.message : "Unable to verify account."
+            /failed to fetch|networkerror/i.test(msg)
+              ? "Network connection interrupted. Please check your internet connection and refresh if needed."
+              : msg
           );
         }
       } finally {
@@ -108,22 +137,70 @@ export default function SessionRoomClient() {
     }
 
     load();
+
+    let unsubscribeAuth: (() => void) | undefined;
+    try {
+      const supabase = getSupabaseClient();
+      const {
+        data: { subscription },
+      } = supabase.auth.onAuthStateChange((event, session) => {
+        if (!active) return;
+        if (event === "SIGNED_OUT") {
+          setAccessToken(null);
+          router.replace("/login");
+          return;
+        }
+        if (
+          (event === "TOKEN_REFRESHED" || event === "SIGNED_IN") &&
+          session?.access_token
+        ) {
+          setAccessToken(session.access_token);
+        }
+      });
+      unsubscribeAuth = () => subscription.unsubscribe();
+    } catch {
+      // Handled in load()
+    }
+
+    function handleOnline() {
+      getValidAccessToken(false)
+        .then((fresh) => {
+          if (active && fresh) {
+            setAccessToken(fresh);
+            setError(null);
+          }
+        })
+        .catch(() => {
+          // Non-fatal
+        });
+    }
+
+    window.addEventListener("online", handleOnline);
     return () => {
       active = false;
+      unsubscribeAuth?.();
+      window.removeEventListener("online", handleOnline);
     };
   }, [router, sessionId]);
 
   async function handleJoin() {
-    if (!accessToken || !sessionId) {
+    if (!sessionId) {
       return;
     }
     setActionBusy(true);
     setError(null);
     try {
-      const joined = await joinSession(accessToken, sessionId);
+      const joined = await runWithFreshToken(
+        (token) => joinSession(token, sessionId),
+        (newToken) => setAccessToken(newToken)
+      );
       setSessionData(joined);
       setCanJoinViaLink(false);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to join session.");
     } finally {
       setActionBusy(false);
@@ -131,15 +208,35 @@ export default function SessionRoomClient() {
   }
 
   async function handleEndSession() {
-    if (!accessToken || !sessionData) {
+    if (!sessionData) {
+      return;
+    }
+    if (
+      !window.confirm(
+        "End this mentoring session for everyone? Both you and the student will be disconnected and redirected to the dashboard."
+      )
+    ) {
       return;
     }
     setActionBusy(true);
     setError(null);
     try {
-      const updated = await endSession(accessToken, sessionData.id);
+      const updated = await runWithFreshToken(
+        (token) => endSession(token, sessionData.id),
+        (newToken) => setAccessToken(newToken)
+      );
+      try {
+        window.sessionStorage.removeItem(`video_call_active:${sessionData.id}`);
+      } catch {
+        // Ignore storage errors
+      }
       setSessionData(updated);
+      router.replace("/dashboard?ended=1");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to end session.");
     } finally {
       setActionBusy(false);
@@ -157,8 +254,16 @@ export default function SessionRoomClient() {
   }
 
   const handleRemoteSessionEnded = useCallback(() => {
+    try {
+      if (sessionId) {
+        window.sessionStorage.removeItem(`video_call_active:${sessionId}`);
+      }
+    } catch {
+      // Ignore storage errors
+    }
     setSessionData((prev) => (prev ? { ...prev, status: "ended" } : prev));
-  }, []);
+    router.replace("/dashboard?ended=1");
+  }, [router, sessionId]);
 
   if (loading) {
     return (
@@ -202,7 +307,7 @@ export default function SessionRoomClient() {
                     onClick={handleEndSession}
                     className="rounded-lg bg-red-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
                   >
-                    {actionBusy ? "Ending..." : "End Session"}
+                    {actionBusy ? "Ending..." : "End Session for Everyone"}
                   </button>
                 )}
               <Link

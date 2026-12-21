@@ -3,18 +3,54 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
-import {
-  ApiError,
-  getMyProfile,
-  syncProfile,
-  type UserRole,
-} from "@/lib/api";
-import { getSupabaseClient } from "@/lib/supabase";
+import { ApiError, getMyProfile } from "@/lib/api";
+import { getSupabaseClient, getValidAccessToken } from "@/lib/supabase";
+
+function EyeIcon({ visible }: { visible: boolean }) {
+  if (visible) {
+    return (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="h-4 w-4"
+        aria-hidden="true"
+      >
+        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-6.94" />
+        <path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19" />
+        <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+        <line x1="1" y1="1" x2="23" y2="23" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="h-4 w-4"
+      aria-hidden="true"
+    >
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
 
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,32 +68,40 @@ export default function LoginPage() {
         });
 
       if (signInError || !data.session?.access_token) {
-        setError(signInError?.message || "Invalid email or password.");
+        const msg = signInError?.message || "Invalid email or password.";
+        if (/failed to fetch|network/i.test(msg)) {
+          setError(
+            "Unable to reach authentication server. Please check your internet connection and try again."
+          );
+          return;
+        }
+        setError(msg);
         return;
       }
 
-      const token = data.session.access_token;
       try {
-        await getMyProfile(token);
+        await getMyProfile(data.session.access_token);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 403) {
-          const pendingRole = window.localStorage.getItem(
-            "pending_signup_role"
-          );
-          if (pendingRole === "mentor" || pendingRole === "student") {
-            await syncProfile(token, pendingRole as UserRole);
-            window.localStorage.removeItem("pending_signup_role");
-          } else {
+        if (err instanceof ApiError && err.status === 401) {
+          const freshToken = await getValidAccessToken(true);
+          if (!freshToken) {
             throw err;
           }
+          await getMyProfile(freshToken);
         } else {
           throw err;
         }
       }
-
       router.push("/dashboard");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Log in failed.");
+      const msg = err instanceof Error ? err.message : "Log in failed.";
+      if (/failed to fetch|network/i.test(msg)) {
+        setError(
+          "Network connection unavailable. Please check your internet connection and try again."
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -99,15 +143,27 @@ export default function LoginPage() {
             >
               Password
             </label>
-            <input
-              id="password"
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Your password"
-              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-            />
+            <div className="relative mt-1">
+              <input
+                id="password"
+                type={showPassword ? "text" : "password"}
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Your password"
+                className="w-full rounded-lg border border-zinc-300 bg-white py-2 pl-3 pr-10 text-sm text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-pressed={showPassword}
+                className="absolute inset-y-0 right-0 flex items-center px-3 text-zinc-500 transition hover:text-zinc-700 focus:outline-none dark:text-zinc-400 dark:hover:text-zinc-200"
+              >
+                <EyeIcon visible={showPassword} />
+              </button>
+            </div>
           </div>
 
           {error && (

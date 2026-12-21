@@ -100,7 +100,7 @@ export default function SessionChatPanel({
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (cancelled) {
+        if (cancelled || wsRef.current !== ws) {
           ws.close();
           return;
         }
@@ -113,7 +113,7 @@ export default function SessionChatPanel({
         if (wasReconnect) {
           getSessionMessages(accessToken, sessionId)
             .then((history) => {
-              if (cancelled) {
+              if (cancelled || wsRef.current !== ws) {
                 return;
               }
               setMessages((prev) => {
@@ -134,6 +134,9 @@ export default function SessionChatPanel({
       };
 
       ws.onmessage = (event) => {
+        if (cancelled || wsRef.current !== ws) {
+          return;
+        }
         try {
           const payload = JSON.parse(String(event.data)) as {
             type?: string;
@@ -191,8 +194,11 @@ export default function SessionChatPanel({
       };
 
       ws.onclose = (event) => {
-        wsRef.current = null;
-        if (cancelled) {
+        const isCurrentSocket = wsRef.current === ws;
+        if (isCurrentSocket) {
+          wsRef.current = null;
+        }
+        if (cancelled || !isCurrentSocket) {
           return;
         }
         // Do not auto-reconnect on permanent auth/session close codes (4400-4404)
@@ -226,9 +232,10 @@ export default function SessionChatPanel({
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
       }
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
+      const activeSocket = wsRef.current;
+      wsRef.current = null;
+      if (activeSocket) {
+        activeSocket.close();
       }
     };
   }, [accessToken, sessionId, sessionStatus, onSessionEnded]);
@@ -246,12 +253,18 @@ export default function SessionChatPanel({
     }
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setWsState((prev) => (prev === "connected" ? "reconnecting" : prev));
       setError("Chat is not connected yet.");
       return;
     }
-    ws.send(JSON.stringify({ type: "chat", message: clean }));
-    setDraft("");
-    setError(null);
+    try {
+      ws.send(JSON.stringify({ type: "chat", message: clean }));
+      setDraft("");
+      setError(null);
+    } catch {
+      setWsState("reconnecting");
+      setError("Unable to send message. Reconnecting to chat...");
+    }
   }
 
   return (

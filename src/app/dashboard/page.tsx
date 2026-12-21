@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useState } from "react";
 import {
+  ApiError,
   checkRoleEndpoint,
   getMyProfile,
   type UserProfile,
@@ -15,7 +16,11 @@ import {
   listMySessions,
   type SessionData,
 } from "@/lib/sessions";
-import { getSupabaseClient } from "@/lib/supabase";
+import {
+  getSupabaseClient,
+  getValidAccessToken,
+  runWithFreshToken,
+} from "@/lib/supabase";
 
 function formatLocalTime(iso: string): string {
   const date = new Date(iso);
@@ -25,10 +30,10 @@ function formatLocalTime(iso: string): string {
 export default function DashboardPage() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionData[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [sessionEndedNotice, setSessionEndedNotice] = useState(false);
   const [roleCheckOutput, setRoleCheckOutput] = useState<string | null>(null);
 
   // Mentor create-session state
@@ -45,28 +50,33 @@ export default function DashboardPage() {
 
     async function loadSessionAndProfile() {
       try {
-        const supabase = getSupabaseClient();
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-
-        if (!session?.access_token) {
+        const token = await getValidAccessToken(false);
+        if (!token) {
           router.replace("/login");
           return;
         }
 
-        const token = session.access_token;
-        const [loadedProfile, loadedSessions] = await Promise.all([
-          getMyProfile(token),
-          listMySessions(token),
-        ]);
+        const [loadedProfile, loadedSessions] = await runWithFreshToken(
+          (freshToken) =>
+            Promise.all([
+              getMyProfile(freshToken),
+              listMySessions(freshToken),
+            ])
+        );
 
         if (active) {
-          setAccessToken(token);
           setProfile(loadedProfile);
           setSessions(loadedSessions);
+          if (new URLSearchParams(window.location.search).get("ended") === "1") {
+            setSessionEndedNotice(true);
+            window.history.replaceState({}, "", "/dashboard");
+          }
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login");
+          return;
+        }
         if (active) {
           setError(
             err instanceof Error ? err.message : "Unable to load profile."
@@ -80,8 +90,40 @@ export default function DashboardPage() {
     }
 
     loadSessionAndProfile();
+
+    let unsubscribeAuth: (() => void) | undefined;
+    try {
+      const supabase = getSupabaseClient();
+      const {
+        data: { subscription },
+      } = supabase.auth.onAuthStateChange((event) => {
+        if (!active) return;
+        if (event === "SIGNED_OUT") {
+          router.replace("/login");
+        }
+      });
+      unsubscribeAuth = () => subscription.unsubscribe();
+    } catch {
+      // Handled by loadSessionAndProfile error state
+    }
+
+    function handleOnline() {
+      getValidAccessToken(false)
+        .then((fresh) => {
+          if (active && fresh) {
+            setError(null);
+          }
+        })
+        .catch(() => {
+          // Non-fatal
+        });
+    }
+
+    window.addEventListener("online", handleOnline);
     return () => {
       active = false;
+      unsubscribeAuth?.();
+      window.removeEventListener("online", handleOnline);
     };
   }, [router]);
 
@@ -95,33 +137,45 @@ export default function DashboardPage() {
   }
 
   async function handleTestRoleRoute(endpoint: "mentor-only" | "student-only") {
-    if (!accessToken) {
-      return;
-    }
     setRoleCheckOutput("Testing...");
-    const result = await checkRoleEndpoint(accessToken, endpoint);
-    setRoleCheckOutput(
-      `GET /api/auth/${endpoint} -> HTTP ${result.status} (${
-        result.ok ? "ALLOWED" : "BLOCKED"
-      }): ${result.message}`
-    );
+    try {
+      const result = await runWithFreshToken((token) =>
+        checkRoleEndpoint(token, endpoint)
+      );
+      setRoleCheckOutput(
+        `GET /api/auth/${endpoint} -> HTTP ${result.status} (${
+          result.ok ? "ALLOWED" : "BLOCKED"
+        }): ${result.message}`
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setRoleCheckOutput(
+        err instanceof Error ? err.message : "Role check failed."
+      );
+    }
   }
 
   async function handleCreateSession(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!accessToken) {
-      return;
-    }
     setSessionError(null);
     setSessionActionBusy(true);
     try {
       const startTimeIso = startTimeInput
         ? new Date(startTimeInput).toISOString()
         : undefined;
-      const created = await createSession(accessToken, startTimeIso);
+      const created = await runWithFreshToken((token) =>
+        createSession(token, startTimeIso)
+      );
       setSessions((prev) => [created, ...prev]);
       setStartTimeInput("");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
       setSessionError(
         err instanceof Error ? err.message : "Failed to create session."
       );
@@ -132,9 +186,6 @@ export default function DashboardPage() {
 
   async function handleJoinSession(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!accessToken) {
-      return;
-    }
     const sessionId = extractSessionId(joinInput);
     if (!sessionId) {
       setSessionError("Please enter a valid session ID or session link.");
@@ -143,9 +194,15 @@ export default function DashboardPage() {
     setSessionError(null);
     setSessionActionBusy(true);
     try {
-      const joined = await joinSession(accessToken, sessionId);
+      const joined = await runWithFreshToken((token) =>
+        joinSession(token, sessionId)
+      );
       router.push(`/session/${joined.id}`);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login");
+        return;
+      }
       setSessionError(
         err instanceof Error ? err.message : "Failed to join session."
       );
@@ -194,6 +251,21 @@ export default function DashboardPage() {
               Log Out
             </button>
           </div>
+
+          {sessionEndedNotice && (
+            <div className="mt-6 flex items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200">
+              <span>
+                The mentoring session has ended for everyone.
+              </span>
+              <button
+                type="button"
+                onClick={() => setSessionEndedNotice(false)}
+                className="rounded px-2 py-0.5 text-xs font-medium hover:bg-blue-100 dark:hover:bg-blue-900"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {error && (
             <div className="mt-6 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">

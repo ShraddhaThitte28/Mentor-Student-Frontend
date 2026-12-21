@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionStatus } from "@/lib/sessions";
+import { getValidAccessToken } from "@/lib/supabase";
 import {
   buildVideoSignalingWsUrl,
   formatMediaError,
@@ -34,6 +35,10 @@ interface SignalingMessage {
   detail?: string;
 }
 
+function getCallIntentKey(sessionId: string): string {
+  return `video_call_active:${sessionId}`;
+}
+
 export default function VideoCallPanel({
   sessionId,
   sessionStatus,
@@ -51,25 +56,87 @@ export default function VideoCallPanel({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptRef = useRef<number>(0);
   const activeCallRef = useRef<boolean>(false);
+  const startingRef = useRef<boolean>(false);
+  const callGenRef = useRef<number>(0);
+  const accessTokenRef = useRef<string>(accessToken);
+  const createAndSendOfferRef = useRef<(iceRestart?: boolean) => Promise<void>>(
+    async () => {}
+  );
+
+  // Perfect Negotiation state refs
+  const makingOfferRef = useRef<boolean>(false);
+  const ignoreOfferRef = useRef<boolean>(false);
+  const isSettingRemoteAnswerPendingRef = useRef<boolean>(false);
+  const polite = userRole === "student";
+
+  useEffect(() => {
+    accessTokenRef.current = accessToken;
+  }, [accessToken]);
 
   const displayStatus: CallStatus =
     sessionStatus === "ended" ? "ended" : callStatus;
 
+  const persistCallIntent = useCallback(
+    (active: boolean) => {
+      try {
+        const key = getCallIntentKey(sessionId);
+        if (active) {
+          window.sessionStorage.setItem(key, "1");
+        } else {
+          window.sessionStorage.removeItem(key);
+        }
+      } catch {
+        // Ignore storage errors in restricted contexts
+      }
+    },
+    [sessionId]
+  );
+
+  // Ensure local and remote <video> elements receive their streams after mounting
+  useEffect(() => {
+    if (!inCall) {
+      return;
+    }
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+      localVideoRef.current.play().catch(() => {
+        // Autoplay may be deferred until user interaction in strict browsers
+      });
+    }
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      remoteVideoRef.current.play().catch(() => {
+        // Autoplay may be deferred until user interaction in strict browsers
+      });
+    }
+  }, [inCall]);
+
   const closePeerConnection = useCallback(() => {
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
+    isSettingRemoteAnswerPendingRef.current = false;
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
       pcRef.current.onconnectionstatechange = null;
+      pcRef.current.oniceconnectionstatechange = null;
       pcRef.current.close();
       pcRef.current = null;
     }
     pendingIceRef.current = [];
+    if (remoteStreamRef.current) {
+      for (const track of remoteStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      remoteStreamRef.current = null;
+    }
     if (remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = null;
     }
@@ -77,29 +144,44 @@ export default function VideoCallPanel({
   }, []);
 
   const cleanupCall = useCallback(
-    (sendHangup: boolean) => {
+    (sendHangup: boolean, clearIntent: boolean) => {
+      // Advance call generation immediately so any in-flight/stale events are ignored
+      callGenRef.current += 1;
       activeCallRef.current = false;
+      startingRef.current = false;
       retryAttemptRef.current = 0;
+      if (clearIntent) {
+        persistCallIntent(false);
+      }
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
 
-      if (sendHangup && wsRef.current?.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(JSON.stringify({ type: "hangup" }));
-        } catch {
-          // Ignore send errors during teardown
+      const activeSocket = wsRef.current;
+      wsRef.current = null;
+      if (activeSocket) {
+        activeSocket.onopen = null;
+        activeSocket.onmessage = null;
+        activeSocket.onclose = null;
+        activeSocket.onerror = null;
+        if (sendHangup && activeSocket.readyState === WebSocket.OPEN) {
+          try {
+            activeSocket.send(JSON.stringify({ type: "hangup" }));
+          } catch {
+            // Ignore send errors during teardown
+          }
+          // Give the browser a brief moment to flush the hangup frame before closing
+          setTimeout(() => {
+            try {
+              activeSocket.close();
+            } catch {
+              // Ignore close errors
+            }
+          }, 120);
+        } else {
+          activeSocket.close();
         }
-      }
-
-      if (wsRef.current) {
-        wsRef.current.onopen = null;
-        wsRef.current.onmessage = null;
-        wsRef.current.onclose = null;
-        wsRef.current.onerror = null;
-        wsRef.current.close();
-        wsRef.current = null;
       }
 
       closePeerConnection();
@@ -119,267 +201,494 @@ export default function VideoCallPanel({
       setCameraOff(false);
       setCallStatus("idle");
     },
-    [closePeerConnection]
+    [closePeerConnection, persistCallIntent]
   );
 
-  // Clean up media tracks & connections on unmount, tab close, or when session ends
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      cleanupCall(true);
-    };
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => {
-      window.removeEventListener("beforeunload", handleBeforeUnload);
-      cleanupCall(true);
-    };
-  }, [cleanupCall]);
+  const ensurePeerConnection = useCallback(
+    (onIceRestartOffer: () => void): RTCPeerConnection => {
+      if (pcRef.current) {
+        return pcRef.current;
+      }
 
-  useEffect(() => {
-    if (sessionStatus === "ended" && (wsRef.current || localStreamRef.current)) {
-      cleanupCall(false);
+      const pc = new RTCPeerConnection(getRtcConfiguration());
+      pcRef.current = pc;
+
+      // Attach local audio & video tracks
+      if (localStreamRef.current) {
+        for (const track of localStreamRef.current.getTracks()) {
+          pc.addTrack(track, localStreamRef.current);
+        }
+      }
+
+      pc.onicecandidate = (event) => {
+        const ws = wsRef.current;
+        if (event.candidate && ws?.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "ice-candidate",
+              candidate: event.candidate.toJSON(),
+            })
+          );
+        }
+      };
+
+      pc.ontrack = (event) => {
+        let stream = event.streams[0];
+        if (!stream) {
+          if (!remoteStreamRef.current) {
+            remoteStreamRef.current = new MediaStream();
+          }
+          remoteStreamRef.current.addTrack(event.track);
+          stream = remoteStreamRef.current;
+        } else {
+          remoteStreamRef.current = stream;
+        }
+
+        if (remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = stream;
+          remoteVideoRef.current.play().catch(() => {
+            // Ignore deferred autoplay error
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        const state = pc.connectionState;
+        if (state === "connected") {
+          setCallStatus("connected");
+          setError(null);
+        } else if (state === "connecting") {
+          setCallStatus("connecting");
+        } else if (state === "disconnected") {
+          setCallStatus("reconnecting");
+        } else if (state === "failed") {
+          if (
+            userRole === "mentor" &&
+            wsRef.current?.readyState === WebSocket.OPEN &&
+            pc.signalingState === "stable"
+          ) {
+            setCallStatus("reconnecting");
+            onIceRestartOffer();
+          } else {
+            setCallStatus("disconnected");
+            setError(
+              "Peer-to-peer connection failed. Restrictive networks/firewalls may block STUN-only WebRTC."
+            );
+          }
+        }
+      };
+
+      return pc;
+    },
+    [userRole]
+  );
+
+  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
+    if (!pc.remoteDescription || !pc.remoteDescription.type) {
+      return;
     }
-  }, [sessionStatus, cleanupCall]);
-
-  function ensurePeerConnection(): RTCPeerConnection {
-    if (pcRef.current) {
-      return pcRef.current;
-    }
-
-    const pc = new RTCPeerConnection(getRtcConfiguration());
-    pcRef.current = pc;
-
-    // Attach local audio & video tracks
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
-        pc.addTrack(track, localStreamRef.current);
-      }
-    }
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: "ice-candidate",
-            candidate: event.candidate.toJSON(),
-          })
-        );
-      }
-    };
-
-    pc.ontrack = (event) => {
-      const [remoteStream] = event.streams;
-      if (remoteVideoRef.current && remoteStream) {
-        remoteVideoRef.current.srcObject = remoteStream;
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      if (state === "connected") {
-        setCallStatus("connected");
-        setError(null);
-      } else if (state === "connecting") {
-        setCallStatus("connecting");
-      } else if (state === "disconnected") {
-        setCallStatus("reconnecting");
-      } else if (state === "failed") {
-        setCallStatus("disconnected");
-        setError(
-          "Peer-to-peer connection failed. Restrictive networks/firewalls may block STUN-only WebRTC."
-        );
-      }
-    };
-
-    return pc;
-  }
-
-  async function flushPendingIce(pc: RTCPeerConnection) {
     const queued = pendingIceRef.current;
     pendingIceRef.current = [];
     for (const candidate of queued) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch {
-        // Ignore stale ICE candidates
+        // Ignore stale ICE candidates from superseded offers
       }
     }
-  }
+  }, []);
 
-  async function createAndSendOffer() {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return;
-    }
-    const pc = ensurePeerConnection();
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    if (offer.sdp) {
-      ws.send(JSON.stringify({ type: "offer", sdp: offer.sdp }));
-    }
-  }
-
-  async function handleStartCall() {
-    if (sessionStatus === "ended") {
-      return;
-    }
-    setError(null);
-    setCallStatus("connecting");
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCallStatus("idle");
-      setError("Your browser does not support camera/microphone access.");
-      return;
-    }
-
-    try {
-      // Request media permissions ONLY when user explicitly starts/joins the call
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true,
+  const createAndSendOffer = useCallback(
+    async (iceRestart = false) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || makingOfferRef.current) {
+        return;
+      }
+      const pc = ensurePeerConnection(() => {
+        void createAndSendOfferRef.current(true);
       });
-      localStreamRef.current = stream;
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
+      // Avoid sending duplicate/overlapping offers while negotiation is already in flight
+      if (!iceRestart && pc.signalingState !== "stable") {
+        return;
       }
-      setInCall(true);
-      activeCallRef.current = true;
-      retryAttemptRef.current = 0;
-      setMicMuted(false);
-      setCameraOff(false);
-
-      const openSignalingSocket = () => {
-        if (!activeCallRef.current) {
+      try {
+        makingOfferRef.current = true;
+        const offer = await pc.createOffer(
+          iceRestart ? { iceRestart: true } : undefined
+        );
+        if (pc.signalingState !== "stable" && !iceRestart) {
           return;
         }
-        const ws = new WebSocket(
-          buildVideoSignalingWsUrl(sessionId, accessToken)
-        );
-        wsRef.current = ws;
+        await pc.setLocalDescription(offer);
+        if (
+          pc.localDescription?.sdp &&
+          wsRef.current === ws &&
+          ws.readyState === WebSocket.OPEN
+        ) {
+          ws.send(
+            JSON.stringify({ type: "offer", sdp: pc.localDescription.sdp })
+          );
+        }
+      } finally {
+        makingOfferRef.current = false;
+      }
+    },
+    [ensurePeerConnection]
+  );
 
-        ws.onopen = () => {
-          if (!activeCallRef.current) {
-            ws.close();
+  useEffect(() => {
+    createAndSendOfferRef.current = createAndSendOffer;
+  }, [createAndSendOffer]);
+
+  const startCall = useCallback(
+    async (isAutoRejoin = false) => {
+      if (
+        sessionStatus === "ended" ||
+        activeCallRef.current ||
+        startingRef.current
+      ) {
+        return;
+      }
+      const gen = ++callGenRef.current;
+      startingRef.current = true;
+      activeCallRef.current = true;
+      setError(null);
+      setCallStatus(isAutoRejoin ? "reconnecting" : "connecting");
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        activeCallRef.current = false;
+        startingRef.current = false;
+        setCallStatus("idle");
+        setError("Your browser does not support camera/microphone access.");
+        return;
+      }
+
+      try {
+        // Request media permissions only on explicit start or restoring a previously active call
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: true,
+        });
+
+        // Guard against unmount/cleanup completing while getUserMedia prompt was pending
+        if (!activeCallRef.current || callGenRef.current !== gen) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+
+        localStreamRef.current = stream;
+        persistCallIntent(true);
+        // Setting inCall=true mounts the <video> element; the useEffect above attaches srcObject
+        setInCall(true);
+        retryAttemptRef.current = 0;
+        setMicMuted(false);
+        setCameraOff(false);
+        startingRef.current = false;
+
+        const openSignalingSocket = async () => {
+          if (!activeCallRef.current || callGenRef.current !== gen) {
             return;
           }
-          retryAttemptRef.current = 0;
-          setCallStatus("waiting");
-          setError(null);
-          ws.send(JSON.stringify({ type: "ready" }));
-        };
-
-        ws.onmessage = async (event) => {
+          let freshToken = accessTokenRef.current;
           try {
-            const msg = JSON.parse(String(event.data)) as SignalingMessage;
-            if (msg.type === "session-ended") {
-              cleanupCall(false);
-              onSessionEnded?.();
-              return;
+            const maybeFresh = await getValidAccessToken(false);
+            if (maybeFresh) {
+              freshToken = maybeFresh;
             }
-            if (msg.type === "error") {
-              setError(msg.detail || "Signaling error");
-              return;
-            }
-
-            if (msg.type === "peer-joined" || msg.type === "peer-ready") {
-              if (msg.from_email) {
-                setRemotePeerLabel(
-                  `${msg.from_email} (${msg.from_role || "peer"})`
-                );
-              }
-              // Mentor deterministically initiates the SDP offer to prevent glare
-              if (userRole === "mentor") {
-                await createAndSendOffer();
-              }
-              return;
-            }
-
-            if (msg.type === "offer" && msg.sdp) {
-              if (msg.from_email) {
-                setRemotePeerLabel(
-                  `${msg.from_email} (${msg.from_role || "peer"})`
-                );
-              }
-              const pc = ensurePeerConnection();
-              await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
-              await flushPendingIce(pc);
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              if (answer.sdp && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "answer", sdp: answer.sdp }));
-              }
-              return;
-            }
-
-            if (msg.type === "answer" && msg.sdp) {
-              const pc = pcRef.current;
-              if (pc) {
-                await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
-                await flushPendingIce(pc);
-              }
-              return;
-            }
-
-            if (msg.type === "ice-candidate" && msg.candidate) {
-              const pc = ensurePeerConnection();
-              if (pc.remoteDescription) {
-                await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-              } else {
-                pendingIceRef.current.push(msg.candidate);
-              }
-              return;
-            }
-
-            if (msg.type === "peer-left") {
-              closePeerConnection();
-              setCallStatus("waiting");
-            }
-          } catch (err) {
-            setError(
-              err instanceof Error
-                ? err.message
-                : "WebRTC signaling handling failed."
-            );
+          } catch {
+            // Proceed with latest prop token; server will reject cleanly if expired
           }
-        };
-
-        ws.onclose = (event) => {
-          if (!activeCallRef.current) {
+          if (!activeCallRef.current || callGenRef.current !== gen) {
             return;
           }
-          if (event.code >= 4400 && event.code <= 4404) {
+
+          const ws = new WebSocket(
+            buildVideoSignalingWsUrl(sessionId, freshToken)
+          );
+          wsRef.current = ws;
+
+          ws.onopen = () => {
             if (
-              event.code === 4403 &&
-              event.reason.toLowerCase().includes("ended")
+              !activeCallRef.current ||
+              callGenRef.current !== gen ||
+              wsRef.current !== ws
             ) {
-              cleanupCall(false);
-              onSessionEnded?.();
+              ws.close();
               return;
             }
-            setError(event.reason || "Video signaling rejected.");
-            cleanupCall(false);
-            return;
-          }
-          if (wsRef.current === ws) {
+            retryAttemptRef.current = 0;
+            setCallStatus(isAutoRejoin ? "reconnecting" : "waiting");
+            setError(null);
+            ws.send(JSON.stringify({ type: "ready" }));
+          };
+
+          ws.onmessage = async (event) => {
+            if (
+              !activeCallRef.current ||
+              callGenRef.current !== gen ||
+              wsRef.current !== ws
+            ) {
+              return;
+            }
+            try {
+              const msg = JSON.parse(String(event.data)) as SignalingMessage;
+              if (msg.type === "session-ended") {
+                cleanupCall(false, true);
+                onSessionEnded?.();
+                return;
+              }
+              if (msg.type === "error") {
+                setError(msg.detail || "Signaling error");
+                return;
+              }
+
+              if (msg.type === "peer-joined" || msg.type === "peer-ready") {
+                if (msg.from_email) {
+                  setRemotePeerLabel(
+                    `${msg.from_email} (${msg.from_role || "peer"})`
+                  );
+                }
+                const pc = pcRef.current;
+                const isStable = !pc || pc.signalingState === "stable";
+                if (userRole === "mentor") {
+                  // Mentor deterministically initiates offer ONLY when stable and idle
+                  if (
+                    isStable &&
+                    !makingOfferRef.current &&
+                    pc?.connectionState !== "connected"
+                  ) {
+                    await createAndSendOffer(false);
+                  }
+                } else if (
+                  msg.type === "peer-joined" &&
+                  pc?.connectionState !== "connected" &&
+                  wsRef.current === ws &&
+                  ws.readyState === WebSocket.OPEN
+                ) {
+                  // When Mentor refreshes while Student is already waiting, reply once with "ready"
+                  // so the refreshed Mentor receives peer-ready and sends a fresh offer (no loop).
+                  ws.send(JSON.stringify({ type: "ready" }));
+                }
+                return;
+              }
+
+              if (msg.type === "offer" && msg.sdp) {
+                if (msg.from_email) {
+                  setRemotePeerLabel(
+                    `${msg.from_email} (${msg.from_role || "peer"})`
+                  );
+                }
+                const pc = ensurePeerConnection(() => {
+                  void createAndSendOffer(true);
+                });
+                const readyForOffer =
+                  !makingOfferRef.current &&
+                  (pc.signalingState === "stable" ||
+                    isSettingRemoteAnswerPendingRef.current);
+                const offerCollision = !readyForOffer;
+
+                ignoreOfferRef.current = !polite && offerCollision;
+                if (ignoreOfferRef.current) {
+                  return;
+                }
+
+                if (offerCollision && pc.signalingState === "have-local-offer") {
+                  await Promise.all([
+                    pc.setLocalDescription({ type: "rollback" }),
+                    pc.setRemoteDescription({ type: "offer", sdp: msg.sdp }),
+                  ]);
+                } else {
+                  await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+                }
+
+                await flushPendingIce(pc);
+
+                if (pc.signalingState !== "have-remote-offer") {
+                  return;
+                }
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                if (
+                  pc.localDescription?.sdp &&
+                  wsRef.current === ws &&
+                  ws.readyState === WebSocket.OPEN
+                ) {
+                  ws.send(
+                    JSON.stringify({
+                      type: "answer",
+                      sdp: pc.localDescription.sdp,
+                    })
+                  );
+                }
+                return;
+              }
+
+              if (msg.type === "answer" && msg.sdp) {
+                const pc = pcRef.current;
+                // Ignore duplicate, stale, or out-of-order answers unless expecting one
+                if (!pc || pc.signalingState !== "have-local-offer") {
+                  return;
+                }
+                isSettingRemoteAnswerPendingRef.current = true;
+                try {
+                  await pc.setRemoteDescription({
+                    type: "answer",
+                    sdp: msg.sdp,
+                  });
+                } finally {
+                  isSettingRemoteAnswerPendingRef.current = false;
+                }
+                await flushPendingIce(pc);
+                return;
+              }
+
+              if (msg.type === "ice-candidate" && msg.candidate) {
+                if (ignoreOfferRef.current) {
+                  return;
+                }
+                const pc = ensurePeerConnection(() => {
+                  void createAndSendOffer(true);
+                });
+                if (pc.remoteDescription && pc.remoteDescription.type) {
+                  try {
+                    await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                  } catch {
+                    // Ignore stale candidates from an earlier negotiation
+                  }
+                } else {
+                  pendingIceRef.current.push(msg.candidate);
+                }
+                return;
+              }
+
+              if (msg.type === "peer-left") {
+                closePeerConnection();
+                setCallStatus("waiting");
+              }
+            } catch (err) {
+              if (!ignoreOfferRef.current) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : "WebRTC signaling handling failed."
+                );
+              }
+            }
+          };
+
+          ws.onclose = (event) => {
+            const isCurrent = wsRef.current === ws;
+            if (isCurrent) {
+              wsRef.current = null;
+            }
+            if (
+              !activeCallRef.current ||
+              callGenRef.current !== gen ||
+              !isCurrent
+            ) {
+              return;
+            }
+            if (event.code >= 4400 && event.code <= 4404) {
+              if (
+                event.code === 4403 &&
+                event.reason.toLowerCase().includes("ended")
+              ) {
+                cleanupCall(false, true);
+                onSessionEnded?.();
+                return;
+              }
+              setError(event.reason || "Video signaling rejected.");
+              cleanupCall(false, false);
+              return;
+            }
             setCallStatus("reconnecting");
             retryAttemptRef.current += 1;
             const delayMs = Math.min(
               1000 * 2 ** (retryAttemptRef.current - 1),
               10000
             );
-            reconnectTimerRef.current = setTimeout(
-              openSignalingSocket,
-              delayMs
-            );
-          }
-        };
-      };
+            reconnectTimerRef.current = setTimeout(() => {
+              void openSignalingSocket();
+            }, delayMs);
+          };
 
-      openSignalingSocket();
-    } catch (err) {
-      cleanupCall(false);
-      setError(formatMediaError(err));
+          ws.onerror = () => {
+            // onclose handles reconnect
+          };
+        };
+
+        await openSignalingSocket();
+      } catch (err) {
+        cleanupCall(false, !isAutoRejoin);
+        setError(
+          isAutoRejoin
+            ? `Could not automatically restore your camera/microphone. Click Start / Join Call to rejoin. (${formatMediaError(err)})`
+            : formatMediaError(err)
+        );
+      }
+    },
+    [
+      cleanupCall,
+      closePeerConnection,
+      createAndSendOffer,
+      ensurePeerConnection,
+      flushPendingIce,
+      onSessionEnded,
+      persistCallIntent,
+      polite,
+      sessionId,
+      sessionStatus,
+      userRole,
+    ]
+  );
+
+  // Clean up media tracks & connections on unmount/tab close without sending hangup
+  // or clearing auto-rejoin intent (ordinary refresh must not end the other peer's call).
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      cleanupCall(false, false);
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      cleanupCall(false, false);
+    };
+  }, [cleanupCall]);
+
+  // Clear auto-rejoin intent and tear down when the session ends
+  useEffect(() => {
+    if (sessionStatus === "ended") {
+      persistCallIntent(false);
+      if (wsRef.current || localStreamRef.current) {
+        cleanupCall(false, true);
+      }
     }
-  }
+  }, [sessionStatus, cleanupCall, persistCallIntent]);
+
+  // Automatically rejoin the video call after a page refresh if the user was previously in the call
+  useEffect(() => {
+    if (sessionStatus === "ended") {
+      return;
+    }
+    let shouldAutoRejoin = false;
+    try {
+      shouldAutoRejoin =
+        window.sessionStorage.getItem(getCallIntentKey(sessionId)) === "1";
+    } catch {
+      shouldAutoRejoin = false;
+    }
+    if (!shouldAutoRejoin) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void startCall(true);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [sessionId, sessionStatus, startCall]);
 
   function handleToggleMic() {
     if (!localStreamRef.current) {
@@ -432,7 +741,7 @@ export default function VideoCallPanel({
             <button
               type="button"
               disabled={sessionStatus === "ended"}
-              onClick={handleStartCall}
+              onClick={() => void startCall(false)}
               className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
             >
               Start / Join Call
@@ -463,10 +772,10 @@ export default function VideoCallPanel({
               </button>
               <button
                 type="button"
-                onClick={() => cleanupCall(true)}
+                onClick={() => cleanupCall(true, true)}
                 className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-red-700"
               >
-                End Call
+                Leave Call
               </button>
             </>
           )}
@@ -481,20 +790,20 @@ export default function VideoCallPanel({
 
       {inCall ? (
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="relative overflow-hidden rounded-lg bg-zinc-950 aspect-video">
+          <div className="relative aspect-video overflow-hidden rounded-lg bg-zinc-950">
             <video
               ref={localVideoRef}
               autoPlay
               muted
               playsInline
-              className="h-full w-full object-cover"
+              className="h-full w-full -scale-x-100 object-cover"
             />
             <span className="absolute bottom-2 left-2 rounded bg-black/60 px-2 py-0.5 text-[11px] text-white">
               You ({userRole}){micMuted ? " • Muted" : ""}
               {cameraOff ? " • Camera Off" : ""}
             </span>
           </div>
-          <div className="relative overflow-hidden rounded-lg bg-zinc-950 aspect-video">
+          <div className="relative aspect-video overflow-hidden rounded-lg bg-zinc-950">
             <video
               ref={remoteVideoRef}
               autoPlay
